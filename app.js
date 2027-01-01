@@ -34,6 +34,45 @@ const isGone = (c, m) => Boolean(c.hidden) && m >= c.hidden;
 const ofMonth = m => (S.entries || []).filter(e => e.month === m);
 const INCOME = '_income'; // entries with this category add money instead of spending it
 const sum = list => list.reduce((t, e) => t + e.cents, 0);
+/* ---------- paydays ---------- */
+// The payday plan lives in the budget document: a first payday, a repeat in days, the usual moves,
+// and special days with moves of their own. Each move may name a category to log it under.
+const plusDays = (iso, n) => { const d = asDate(iso); return isoDay(new Date(d.getFullYear(), d.getMonth(), d.getDate() + n)); };
+function paydays(from, to) {
+  const p = S.budget?.payday, out = [];
+  if (!p?.start || !(p.every > 0)) return out;
+  for (let d = p.start; d <= to; d = plusDays(d, p.every)) if (d >= from) out.push(d);
+  return out;
+}
+const byOrder = map => Object.entries(map || {}).map(([id, m]) => ({ id, ...m })).filter(m => !m.off).sort((a, b) => a.order - b.order);
+const movesOn = day => byOrder(S.budget.payday.special?.[day]?.moves || S.budget.payday.moves);
+const doneOn = day => S.budget.payday?.done?.[day];
+const inPlan = id => byOrder(S.budget.payday?.moves).some(m => m.cat === id);
+// What the payday plan sends to a category in a month. Past paydays count as they were logged.
+const fromPaydays = (id, month) => paydays(month + '-01', month + '-31').reduce((t, day) => {
+  const done = doneOn(day);
+  return t + (done ? done.logged?.[id] || 0 : sum(movesOn(day).filter(m => m.cat === id)));
+}, 0);
+// Logged and skipped paydays drop off. So do ones more than a month old.
+const duePaydays = () => S.budget.payday ? paydays(plusDays(isoDay(), -31), isoDay()).filter(d => !doneOn(d) && movesOn(d).length) : [];
+const dayName = d => asDate(d).toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' });
+// The ids come from the payday and the move, so logging the same payday on both phones can't count it twice.
+function logPayday(day, moves) {
+  const logged = {}, list = moves.filter(m => m.cat && m.cents);
+  for (const m of list) {
+    logged[m.cat] = (logged[m.cat] || 0) + m.cents;
+    write(store.saveEntry({ id: `payday-${day}-${m.id}`, by: S.user.uid, at: Date.now(), cents: m.cents, cat: m.cat, date: day, month: day.slice(0, 7), note: 'Payday' }));
+  }
+  write(store.mergeBudget({ payday: { done: { [day]: { by: S.user.uid, logged } } } }));
+  toast(list.length ? `Logged ${list.length} payday moves` : 'Payday checked off', 'Undo', () => {
+    list.forEach(m => write(store.removeEntry(`payday-${day}-${m.id}`)));
+    write(store.mergeBudget({ payday: { done: { [day]: null } } }));
+  });
+}
+const paydayCard = day => `<section class="pay pad"><h2>Payday, ${dayName(day)}</h2><p>Make these moves at your bank, then log them here.</p>
+  ${movesOn(day).map(m => `<div class="row"><b>${esc(m.name)}</b><span class="amt">${money(m.cents)}</span>${m.cat ? '' : '<small>Not counted as spending</small>'}</div>`).join('')}
+  <button class="btn" data-log="${day}">Log these moves</button><button class="btn alt" data-adjust="${day}">Change amounts or skip</button></section>`;
+
 function summary(month) {
   const list = ofMonth(month), rows = cats().map(c => {
     const spent = sum(list.filter(e => e.cat === c.id)), gone = isGone(c, month), plan = gone ? 0 : planned(c, month);
@@ -43,7 +82,8 @@ function summary(month) {
   const tot = (a, k) => a.reduce((t, r) => t + r[k], 0);
   const extra = sum(list.filter(e => e.cat === INCOME)), base = tot(spend, 'plan'), spent = tot(spend, 'spent');
   // A bill that costs more than planned has to come out of spending money.
-  const billOver = bills.reduce((t, r) => t + Math.max(0, r.spent - r.plan), 0), plan = base + extra - billOver;
+  // Money the payday plan sends there on purpose doesn't count as running over.
+  const billOver = bills.reduce((t, r) => t + Math.max(0, r.spent - Math.max(r.plan, fromPaydays(r.id, month))), 0), plan = base + extra - billOver;
   return { spend, bills, extra, base, billOver, plan, spent, left: plan - spent, billPlan: tot(bills, 'plan'), billSpent: tot(bills, 'spent') };
 }
 const person = uid => S.budget?.people?.[uid] || 'Someone';
@@ -77,14 +117,14 @@ function monthView() {
   return `<header class="top">${monthBar()}<p>${left < 0 ? 'Over budget by' : now ? 'Left to spend' : 'Left over'}</p>
     <h1 class="big">${money(Math.abs(left), true)}</h1><span class="track"><i style="width:${pct(m.spent, m.plan)}%"></i></span>
     <p class="under"><span>${money(m.spent, true)} of ${money(m.plan, true)} spent</span><span>${side}</span></p>
-    ${m.extra || m.billOver ? `<p class="under"><span>${money(m.base, true)} budget${m.extra ? ` + ${money(m.extra, true)} extra income` : ''}${m.billOver ? ` − ${money(m.billOver, true)} bills over plan` : ''}</span></p>` : ''}${syncNote()}</header>
+    ${m.extra || m.billOver >= 100 ? `<p class="under"><span>${money(m.base, true)} budget${m.extra ? ` + ${money(m.extra, true)} extra income` : ''}${m.billOver >= 100 ? ` − ${money(m.billOver, true)} bills over plan` : ''}</span></p>` : ''}${syncNote()}</header>${now ? duePaydays().map(paydayCard).join('') : ''}
   <section class="pad"><h2>Spending</h2>${m.spend.map(r => `<button class="row ${r.left < 0 ? 'over' : ''}" data-cat="${esc(r.id)}"><b>${esc(r.name)}</b>
     <span class="amt">${r.left < 0 ? money(-r.left, true) + ' over' : money(r.left, true) + ' left'}</span>
     <span class="track"><i style="width:${pct(r.spent, r.plan)}%"></i></span></button>`).join('')}
     ${people.length > 1 && people.every(p => p[1] > 0) ? `<div class="split">${people.map(([n, c]) => `<span style="flex:${c}">${esc(n)}<b>${money(c, true)}</b></span>`).join('')}</div>` : ''}</section>
   <section class="bills pad"><h2>Bills and savings</h2><p>${money(m.billSpent, true)} of ${money(m.billPlan, true)} paid</p>
-    ${m.bills.map(r => `<button class="row ${r.spent ? 'done' : ''}" data-${r.spent ? 'cat' : 'pay'}="${esc(r.id)}"><b>${esc(r.name)}</b>
-      <span class="amt">${r.spent ? 'Paid ' + money(r.spent) : money(r.plan)}</span></button>`).join('')}</section>
+    ${m.bills.map(r => `<button class="row ${r.spent ? 'done' : ''}" data-${r.spent || inPlan(r.id) ? 'cat' : 'pay'}="${esc(r.id)}"><b>${esc(r.name)}</b>
+      <span class="amt">${r.spent ? 'Paid ' + money(r.spent) : money(fromPaydays(r.id, S.month) || r.plan)}</span>${inPlan(r.id) && !r.spent ? '<small>On paydays</small>' : ''}</button>`).join('')}</section>
   <section class="pad"><h2>Extra income</h2><p class="note">Anything beyond the regular paychecks. It adds to what’s left to spend.</p>
     ${ofMonth(S.month).filter(e => e.cat === INCOME).map(e => entryRow(e, false)).join('')}<button class="btn alt" data-do="income">Add extra income</button></section>`;
 }
@@ -122,10 +162,21 @@ function budgetView() {
     <h2 style="margin-top:28px">Does it fit?</h2><div class="bud"><label for="income">Take-home a month</label><input id="income" inputmode="decimal" value="${(income / 100).toFixed(2).replace('.00', '')}"></div>
     <p class="sum"><span>Extra income in ${monthName(now)}</span><span>${money(extra)}</span></p><p class="sum"><span>Planned</span><span>${money(total)}</span></p>
     <p class="sum"><span>Left over</span><span class="${income + extra < total ? 'neg' : ''}">${money(income + extra - total)}</span></p>
+    ${planView()}
     <h2 style="margin-top:28px">This phone</h2><label class="f" for="me">Your name</label><input id="me" maxlength="30" value="${esc(S.budget.people?.[S.user.uid])}">
     <button class="btn alt" data-do="csv">Export entries as a spreadsheet</button>
-    <label class="btn alt" style="display:grid;place-items:center;cursor:pointer">Load a budget file<input id="file" type="file" accept=".json,application/json" hidden></label>
+    <label class="btn alt" style="display:grid;place-items:center;cursor:pointer">Load a budget or payday file<input id="file" type="file" accept=".json,application/json" hidden></label>
     <button class="btn alt warn" data-do="out">Sign out</button></section>`;
+}
+function planView() {
+  const p = S.budget.payday, rows = (moves, day) => moves.map(m => `<button class="row" data-move="${esc(m.id)}" data-day="${day}"><b>${esc(m.name)}</b><span class="amt">${money(m.cents)}</span>
+    <small>${m.cat ? 'Logged as ' + esc(catName(m.cat)) : 'Not counted as spending'}</small></button>`).join('');
+  if (!p?.start) return '';
+  const now = isoDay(), next = paydays(now, plusDays(now, p.every * 2)).find(d => !doneOn(d));
+  const special = Object.keys(p.special || {}).filter(d => d >= now && !doneOn(d)).sort();
+  return `<h2 style="margin-top:28px">Each payday</h2><p class="note">${next ? `Next: ${dayName(next)}. ` : ''}Tap a move to change it.</p>${rows(byOrder(p.moves), '')}
+    <button class="btn alt" data-do="newmove">Add a move</button>
+    ${special.map(d => `<h3 class="day">${dayName(d)} only</h3>${rows(movesOn(d), d)}`).join('')}`;
 }
 const views = { month: monthView, list: listView, year: yearView, budget: budgetView };
 const signView = () => `<div class="sign"><form id="sign"><h1>Spending</h1><label class="f" for="email">Email</label><input id="email" type="email" autocomplete="username" autocapitalize="none" required>
@@ -214,6 +265,45 @@ function entrySheet(entry, preset = {}) {
     put(e, c.group === 'bill' ? `Saved ${c.name}` : `Saved. ${c.name}: ${money(Math.abs(left), true)} ${left < 0 ? 'over' : 'left'}`);
   };
 }
+function adjustSheet(day) {
+  const moves = movesOn(day);
+  openSheet('Payday moves', `<form id="pf" novalidate><p class="note">${dayName(day)}. This changes only this payday. Enter 0 for anything you didn’t move.</p>
+    ${moves.map((m, i) => `<div class="bud"><label for="m${i}">${esc(m.name)}</label><input id="m${i}" inputmode="decimal" value="${(m.cents / 100).toFixed(2).replace('.00', '')}"></div>`).join('')}
+    <p class="err" id="perr" role="alert"></p><button class="btn">Log these moves</button><button type="button" class="btn alt" id="skip">Skip this payday</button></form>`);
+  $('#skip').onclick = () => { sheet.close(); logPayday(day, []); };
+  $('#pf').onsubmit = ev => {
+    ev.preventDefault();
+    const list = moves.map((m, i) => ({ ...m, cents: toCents($('#m' + i).value) }));
+    if (list.some(m => m.cents === null)) return void ($('#perr').textContent = 'Enter an amount for each one, or 0.');
+    sheet.close();
+    if (doneOn(day)) return toast('This payday is already logged.');
+    logPayday(day, list);
+  };
+}
+function moveSheet(id, day) {
+  const m = id ? (day ? S.budget.payday.special[day].moves : S.budget.payday.moves)[id] : null;
+  const bills = cats().filter(c => c.group === 'bill' && (!c.hidden || c.id === m?.cat));
+  openSheet(m ? 'Payday move' : 'New payday move', `<form id="mf" novalidate><label class="f" for="mn">Name</label><input id="mn" maxlength="40" value="${esc(m?.name)}">
+    <label class="f" for="ma">Amount each payday</label><input id="ma" inputmode="decimal" value="${m ? (m.cents / 100).toFixed(2).replace('.00', '') : ''}">
+    <label class="f" for="mc">Log it as</label><select id="mc"><option value="">Nothing, it isn’t spending</option>${bills.map(c => `<option value="${esc(c.id)}" ${c.id === m?.cat ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select>
+    <p class="err" id="merr" role="alert"></p><button class="btn">Save</button>${m ? '<button type="button" class="btn alt warn" id="moff">Remove this move</button>' : ''}</form>`);
+  const when = day ? `on ${dayName(day)}` : 'each payday';
+  const save = (lines, move) => {
+    const moves = { [id || 'm' + store.newId().replace(/\W/g, '')]: move };
+    openSheet('Change the payday plan?', `${lines.map(l => `<p style="margin-top:12px;font-size:18px">${esc(l)}</p>`).join('')}<p class="note">This changes the plan on both phones. Paydays already logged stay as they were.</p>
+      <button class="btn" id="yes">Change plan</button><button class="btn alt" data-do="close">Keep it as it is</button>`);
+    $('#yes').onclick = () => { sheet.close(); write(store.mergeBudget({ payday: day ? { special: { [day]: { moves } } } : { moves } })); toast('Payday plan changed'); };
+  };
+  if (m) $('#moff').onclick = () => save([`Remove ${m.name} (${money(m.cents)}) ${when}`], { off: true });
+  $('#mf').onsubmit = ev => {
+    ev.preventDefault();
+    const name = $('#mn').value.trim(), cents = toCents($('#ma').value), cat = $('#mc').value || null;
+    if (!name || cents === null) return void ($('#merr').textContent = 'Enter a name and an amount.');
+    const as = cat ? `logged as ${catName(cat)}` : 'not counted as spending';
+    save([m ? `${m.name}: ${money(m.cents)} to ${money(cents)} ${when}` : `Add ${name}: ${money(cents)} ${when}`, `It will be ${as}.`],
+      { name, cents, cat, order: m?.order ?? 1 + Math.max(0, ...Object.values(S.budget.payday.moves).map(x => x.order || 0)) });
+  };
+}
 function catSheet(id) {
   const c = S.budget.cats[id], list = ofMonth(S.month).filter(e => e.cat === id).sort((a, b) => b.date.localeCompare(a.date));
   const spent = sum(list), plan = isGone(c, S.month) ? 0 : planned(c, S.month);
@@ -250,6 +340,7 @@ function categorySheet(id, group) {
 async function loadFile(file) {
   try {
     const data = JSON.parse(await file.text()), now = thisMonth(), patch = { cats: {} };
+    if (data.payday) return loadPayday(data.payday);
     if (!Array.isArray(data.categories) || !data.categories.length) throw new Error('no categories');
     data.categories.forEach((c, i) => {
       if (!c.name || !Number.isFinite(c.amount) || c.amount < 0) throw new Error('bad category');
@@ -261,7 +352,23 @@ async function loadFile(file) {
     const done = `Loaded ${data.categories.length} categories`;
     if (!S.budget?.cats) { write(store.mergeBudget(patch)); toast(done); }
     else confirmBudget([`Load ${data.categories.length} categories from ${file.name}. Amounts with the same name are replaced.`], patch, done);
-  } catch (e) { console.error(e); toast("That file isn't a budget file for this app."); }
+  } catch (e) { console.error(e); toast(/^missing category/.test(e.message) ? `Your budget has no category named “${e.message.slice(17)}”.` : "That file isn't a budget file for this app."); }
+}
+function loadPayday(p) {
+  const read = list => Object.fromEntries(list.map((m, i) => {
+    const cat = m.category ? cats().find(c => c.name === m.category && !c.hidden)?.id : null;
+    if (cat === undefined) throw new Error('missing category ' + m.category);
+    if (!m.name || !Number.isFinite(m.amount) || m.amount < 0) throw new Error('bad move');
+    return ['m' + i, { name: m.name, cents: Math.round(m.amount * 100), cat, order: i }];
+  }));
+  if (!/^\d{4}-\d\d-\d\d$/.test(p.start) || !(p.every > 0)) throw new Error('bad dates');
+  if (!S.budget?.cats) return toast('Load your budget file first, then this one.');
+  const old = S.budget.payday?.moves || {}, moves = read(p.moves);
+  for (const id in old) if (!moves[id]) moves[id] = { off: true };
+  const special = Object.fromEntries(Object.entries(p.special || {}).map(([d, list]) => [d, { moves: read(list) }]));
+  openSheet('Load the payday plan?', `<p style="margin-top:12px;font-size:18px">${p.moves.length} moves every ${p.every} days, starting ${dayName(p.start)}.</p>
+    <p class="note">It shows on both phones on each payday. Your budget amounts stay as they are.</p><button class="btn" id="yes">Load plan</button><button class="btn alt" data-do="close">Cancel</button>`);
+  $('#yes').onclick = () => { sheet.close(); write(store.mergeBudget({ payday: { start: p.start, every: p.every, moves, special } })); toast('Payday plan loaded'); };
 }
 async function exportCsv() {
   if (store.demo) return toast('Exporting works in the real app.');
@@ -275,7 +382,7 @@ async function exportCsv() {
 }
 const signErrors = { 'auth/network-request-failed': 'No connection. Try again when you’re online.', 'auth/too-many-requests': 'Too many tries. Wait a few minutes, then try again.', 'auth/operation-not-allowed': 'Email sign-in isn’t turned on in Firebase yet.' };
 const actions = {
-  add: () => entrySheet(null), income: () => entrySheet(null, { cat: INCOME, date: S.month === thisMonth() ? isoDay() : S.month + '-01' }), close: () => sheet.close(), csv: exportCsv, reload: () => location.reload(),
+  add: () => entrySheet(null), newmove: () => moveSheet(null, ''), income: () => entrySheet(null, { cat: INCOME, date: S.month === thisMonth() ? isoDay() : S.month + '-01' }), close: () => sheet.close(), csv: exportCsv, reload: () => location.reload(),
   empty: () => write(store.mergeBudget({ cats: { groceries: { name: 'Groceries', group: 'spend', order: 0, amounts: { [thisMonth()]: 0 } } } })),
   out: () => {
     const waiting = S.meta.hasPendingWrites;
@@ -301,6 +408,9 @@ document.addEventListener('click', ev => {
   else if (d.go) { S.month = shift(S.month, Number(d.go)); render(true); }
   else if (d.month) { S.month = d.month; S.view = 'month'; render(true); }
   else if ('who' in d) { S.who = d.who; render(true); }
+  else if (d.log) { if (!doneOn(d.log)) logPayday(d.log, movesOn(d.log)); }
+  else if (d.adjust) adjustSheet(d.adjust);
+  else if (d.move) moveSheet(d.move, d.day);
   else if (d.cat) catSheet(d.cat);
   else if (d.addcat || d.pay) {
     const id = d.addcat || d.pay, date = S.month === thisMonth() ? isoDay() : S.month + '-01';

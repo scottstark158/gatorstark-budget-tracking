@@ -32,6 +32,7 @@ Write the addresses in lowercase, and add both users before publishing the rules
 ## Files
 
 - `app.js`: screens and budget math
+- The payday plan (dates and amounts) is stored in Firestore too, and loaded from a file like the budget.
 - `store.js`: everything that talks to Firebase
 - `firebase.js`: the parts of the Firebase SDK this uses, bundled from npm (13.5.1)
 - `sw.js`: lets the app open offline

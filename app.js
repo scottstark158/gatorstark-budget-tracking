@@ -31,7 +31,10 @@ function planned(cat, month) {
 }
 // hidden holds the month a category was removed from the budget.
 const isGone = (c, m) => Boolean(c.hidden) && m >= c.hidden;
-const ofMonth = m => (S.entries || []).filter(e => e.month === m);
+const wholeMonth = m => (S.entries || []).filter(e => e.month === m);
+// A split purchase is one entry with parts. Sums by category work on its parts, which keep the entry's id.
+const pieces = list => list.flatMap(e => e.parts ? e.parts.map(p => ({ ...e, ...p, split: true })) : [e]);
+const ofMonth = m => pieces(wholeMonth(m));
 const INCOME = '_income'; // entries with this category add money instead of spending it
 const sum = list => list.reduce((t, e) => t + e.cents, 0);
 /* ---------- paydays ---------- */
@@ -104,8 +107,8 @@ const put = (e, msg, label, fn) => { write(store.saveEntry(e)); if (msg) toast(m
 const monthBar = () => `<div class="mon"><button data-go="-1" aria-label="Previous month" ${S.month <= first ? 'disabled' : ''}>‹</button>
   <span>${monthName(S.month)}</span><button data-go="1" aria-label="Next month" ${S.month >= thisMonth() ? 'disabled' : ''}>›</button></div>`;
 const syncNote = () => store.demo ? '<p class="pill">Preview. Made-up purchases, nothing is saved.</p>' : !navigator.onLine ? '<p class="pill">Offline. New entries will sync later.</p>' : S.meta.hasPendingWrites ? '<p class="pill">Syncing…</p>' : '';
-const entryRow = (e, showCat = true) => `<button class="row" data-edit="${esc(e.id)}"><b>${esc(showCat ? catName(e.cat) : e.note || asDate(e.date).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }))}</b>
-  <span class="amt">${money(e.cents)}</span><small>${esc([showCat && e.note, !showCat && e.note && asDate(e.date).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })].filter(Boolean).join(''))}</small><small>${esc(person(e.by))}</small></button>`;
+const entryRow = (e, showCat = true) => `<button class="row" data-edit="${esc(e.id)}"><b>${esc(showCat ? (e.parts ? e.note || 'Split purchase' : catName(e.cat)) : e.note || asDate(e.date).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }))}</b>
+  <span class="amt">${money(e.cents)}</span><small>${esc([showCat && (e.parts ? e.parts.map(p => `${catName(p.cat)} ${money(p.cents)}`).join(', ') : e.note), !showCat && e.note && asDate(e.date).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })].filter(Boolean).join(''))}</small><small>${esc(person(e.by))}</small></button>`;
 
 /* ---------- screens ---------- */
 function monthView() {
@@ -129,7 +132,7 @@ function monthView() {
     ${ofMonth(S.month).filter(e => e.cat === INCOME).map(e => entryRow(e, false)).join('')}<button class="btn alt" data-do="income">Add extra income</button></section>`;
 }
 function listView() {
-  let list = ofMonth(S.month);
+  let list = wholeMonth(S.month);
   const people = [...new Set(list.map(e => e.by))];
   if (!people.includes(S.who)) S.who = '';
   if (S.who) list = list.filter(e => e.by === S.who);
@@ -221,20 +224,50 @@ function confirmBudget(lines, patch, done = 'Budget changed') {
 }
 function entrySheet(entry, preset = {}) {
   const old = entry?.id ? entry : null, v = { date: isoDay(), ...preset, ...entry };
-  const options = cats().filter(c => !c.hidden || c.id === v.cat);
-  const chip = c => `<button type="button" data-pick="${esc(c.id)}" aria-pressed="${c.id === v.cat}">${esc(c.name)}</button>`;
+  const options = cats().filter(c => !c.hidden || c.id === v.cat || v.parts?.some(p => p.cat === c.id));
+  const chip = c => `<button type="button" data-pick="${esc(c.id)}" aria-pressed="${c.id === v.cat || Boolean(v.parts?.some(p => p.cat === c.id))}">${esc(c.name)}</button>`;
   const spend = options.filter(c => c.group !== 'bill'), bill = options.filter(c => c.group === 'bill');
+  let lines = (v.parts || []).map(p => ({ cat: p.cat, text: (Math.abs(p.cents) / 100).toFixed(2) })), split = lines.length > 0;
   let cat = v.cat === INCOME ? null : v.cat, income = v.cat === INCOME, sent = false;
   openSheet(old ? 'Edit entry' : 'Add to the month', `<form id="entry" novalidate>
     <div class="chips"><button type="button" data-kind="" aria-pressed="${!income}">Spending</button><button type="button" data-kind="1" aria-pressed="${income}">Extra income</button></div>
     <input id="amount" inputmode="decimal" autocomplete="off" placeholder="$0" aria-label="Amount" value="${v.cents ? (Math.abs(v.cents) / 100).toFixed(2).replace('.00', '') : ''}">
-    <div id="picks" ${income ? 'hidden' : ''}><div class="chips" role="group" aria-label="Category">${spend.map(chip).join('')}</div>
+    <div id="picks" ${income ? 'hidden' : ''}><label class="chk"><input id="split" type="checkbox" ${split ? 'checked' : ''}> Split across categories</label><div id="lines"></div><div class="chips" role="group" aria-label="Category">${spend.map(chip).join('')}</div>
     <p class="f" style="margin-top:16px;font-weight:600;font-size:14px;color:var(--soft)">Bills and savings</p><div class="chips" style="margin-top:6px" role="group" aria-label="Bills and savings">${bill.map(chip).join('')}</div></div>
-    <div class="two"><label class="f">Date<input id="date" type="date" value="${esc(v.date)}" min="${first}-01"></label><label class="f">Note<input id="note" maxlength="80" autocomplete="off" placeholder="Optional" value="${esc(v.note)}"></label></div>
+    <div class="two"><label class="f">Date<input id="date" type="date" value="${esc(v.date)}" min="${first}-01"></label><label class="f">Note<input id="note" maxlength="80" autocomplete="off" placeholder="Store or note" value="${esc(v.note)}"></label></div>
     <label class="chk" id="refrow" ${income ? 'hidden' : ''}><input id="refund" type="checkbox" ${v.cents < 0 ? 'checked' : ''}> This is a refund</label>
     <p class="err" id="enterr" role="alert"></p><button class="btn">Save</button>${old ? '<button type="button" class="btn alt warn" id="del">Delete</button>' : ''}</form>`);
   const form = $('#entry');
   if (!old && !v.cents) $('#amount').focus();
+  // Works out a split. One category left blank gets whatever remains of the total.
+  const work = () => {
+    const total = toCents($('#amount').value), cents = lines.map(l => l.text.trim() ? toCents(l.text) : null);
+    const bad = lines.some((l, i) => l.text.trim() && cents[i] === null), blank = lines.filter(l => !l.text.trim());
+    return { total, cents, bad, blank, rest: (total || 0) - cents.reduce((t, c) => t + (c || 0), 0) };
+  };
+  const status = () => {
+    if (!split) return;
+    const w = work();
+    form.querySelectorAll('[data-line]').forEach(x => x.placeholder = w.blank.length === 1 && w.rest > 0 ? (w.rest / 100).toFixed(2) : '0');
+    $('#rest').textContent = !lines.length ? 'Tap each category from this trip.' : !w.total ? 'Enter the total above.' : w.rest < 0 ? `${money(-w.rest)} more than the total`
+      : w.rest === 0 ? 'All assigned' : w.blank.length === 1 ? `The other ${money(w.rest)} goes to ${catName(w.blank[0].cat)}` : `${money(w.rest)} left to assign`;
+  };
+  const drawLines = () => {
+    $('#lines').innerHTML = !split ? '' : lines.map((l, i) => `<div class="bud"><label for="l${i}">${esc(catName(l.cat))}</label><input id="l${i}" data-line="${i}" inputmode="decimal" autocomplete="off" value="${esc(l.text)}"></div>`).join('') + '<p class="sum" id="rest" aria-live="polite"></p>';
+    form.querySelectorAll('[data-pick]').forEach(x => x.setAttribute('aria-pressed', split ? lines.some(l => l.cat === x.dataset.pick) : x.dataset.pick === cat));
+    status();
+  };
+  drawLines();
+  form.oninput = ev => {
+    if (ev.target.dataset.line) lines[ev.target.dataset.line].text = ev.target.value;
+    if (ev.target.id === 'split') {
+      split = ev.target.checked;
+      if (split && cat && !lines.length) lines = [{ cat, text: '' }];
+      if (!split) { cat = lines[0]?.cat ?? cat; lines = []; }
+      return drawLines();
+    }
+    status();
+  };
   form.onclick = ev => {
     const k = ev.target.closest('[data-kind]'), b = ev.target.closest('[data-pick]');
     if (k) {
@@ -243,8 +276,10 @@ function entrySheet(entry, preset = {}) {
       $('#picks').hidden = $('#refrow').hidden = income;
     }
     if (!b) return;
-    cat = b.dataset.pick;
-    form.querySelectorAll('[data-pick]').forEach(x => x.setAttribute('aria-pressed', x === b));
+    if (!split) cat = b.dataset.pick;
+    else if (lines.some(l => l.cat === b.dataset.pick)) lines = lines.filter(l => l.cat !== b.dataset.pick);
+    else lines.push({ cat: b.dataset.pick, text: '' });
+    drawLines();
   };
   if (old) $('#del').onclick = () => {
     sheet.close();
@@ -255,12 +290,21 @@ function entrySheet(entry, preset = {}) {
     ev.preventDefault();
     if (sent) return;
     const cents = toCents($('#amount').value), date = $('#date').value;
-    const fail = !cents ? 'Enter an amount, such as 42.18.' : !income && !cat ? 'Pick a category.' : !/^\d{4}-\d\d-\d\d$/.test(date) ? 'Pick a date.' : date < first + '-01' ? 'Pick a date within the past year.' : '';
+    const w = split && !income ? work() : null;
+    const fail = !cents ? 'Enter an amount, such as 42.18.' : w ? (!lines.length ? 'Pick the categories for this trip.' : w.bad ? 'Check the category amounts.' : w.rest < 0 ? `The categories add up to ${money(-w.rest)} more than the total.`
+      : w.blank.length > 1 || (w.blank.length ? !w.rest : w.rest) ? `Assign the other ${money(w.rest)}, or remove a category you don’t need.` : w.cents.some(c => c === 0) ? 'Remove any category with nothing in it.' : '') || (!/^\d{4}-\d\d-\d\d$/.test(date) ? 'Pick a date.' : '') : !income && !cat ? 'Pick a category.' : !/^\d{4}-\d\d-\d\d$/.test(date) ? 'Pick a date.' : date < first + '-01' ? 'Pick a date within the past year.' : '';
+    if (!fail && date < first + '-01') return void ($('#enterr').textContent = 'Pick a date within the past year.');
     if (fail) return void ($('#enterr').textContent = fail);
     sent = true;
-    const e = { ...(old || { id: store.newId(), by: S.user.uid, at: Date.now() }), cents: !income && $('#refund').checked ? -cents : cents, cat: income ? INCOME : cat, date, month: date.slice(0, 7), note: $('#note').value.trim() };
+    const sign = !income && $('#refund').checked ? -1 : 1;
+    const parts = w && lines.length > 1 ? lines.map((l, i) => ({ cat: l.cat, cents: sign * (w.cents[i] ?? w.rest) })) : null;
+    if (w && !parts) cat = lines[0].cat;
+    const e = { ...(old || { id: store.newId(), by: S.user.uid, at: Date.now() }), cents: !income && $('#refund').checked ? -cents : cents, cat: income ? INCOME : parts ? null : cat, date, month: date.slice(0, 7), note: $('#note').value.trim() };
+    delete e.parts;
+    if (parts) e.parts = parts;
     sheet.close();
     if (income) return put(e, `Saved. ${money(cents)} added to what’s left`);
+    if (parts) return put(e, `Saved across ${parts.length} categories`);
     const c = S.budget.cats[cat], left = planned(c, e.month) - sum(ofMonth(e.month).filter(x => x.cat === cat && x.id !== e.id)) - e.cents;
     put(e, c.group === 'bill' ? `Saved ${c.name}` : `Saved. ${c.name}: ${money(Math.abs(left), true)} ${left < 0 ? 'over' : 'left'}`);
   };
@@ -373,7 +417,7 @@ function loadPayday(p) {
 async function exportCsv() {
   if (store.demo) return toast('Exporting works in the real app.');
   const cell = v => { v = String(v ?? ''); if (/^[=+@\t\r]|^-(?![\d.]+$)/.test(v)) v = "'" + v; return `"${v.replace(/"/g, '""')}"`; };
-  const rows = [...S.entries].sort((a, b) => a.date.localeCompare(b.date)).map(e => [e.date, e.cat === INCOME ? 'Income' : 'Spending', (e.cents / 100).toFixed(2), catName(e.cat), person(e.by), e.note]);
+  const rows = pieces(S.entries).sort((a, b) => a.date.localeCompare(b.date)).map(e => [e.date, e.cat === INCOME ? 'Income' : 'Spending', (e.cents / 100).toFixed(2), catName(e.cat), person(e.by), e.note]);
   const file = new File(['\ufeff' + [['Date', 'Type', 'Amount', 'Category', 'Who', 'Note'], ...rows].map(r => r.map(cell).join(',')).join('\r\n')], `spending-${isoDay()}.csv`, { type: 'text/csv' });
   if (/iPhone|iPad|Android/.test(navigator.userAgent) && navigator.canShare?.({ files: [file] })) return navigator.share({ files: [file] }).catch(() => {});
   const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(file), download: file.name });
